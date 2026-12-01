@@ -76,6 +76,29 @@ public final class BsonSchemaConverterTest {
         expectThrows("int64 without type rejected",
                 field("{\"format\":\"int64\"}"));
 
+        // --- anyOf with a decimal branch; non-decimal ---------------------
+        expectEquals("anyOf decimal + enum",
+                field("{\"anyOf\":[{\"type\":\"string\",\"format\":\"decimal\"},{\"enum\":[\"FULL\"]}]}"),
+                "/properties/f", "{\"anyOf\":[{\"bsonType\":\"decimal\"},{\"enum\":[\"FULL\"]}]}");
+        expectEquals("anyOf decimal + non-decimal + null",
+                field("{\"anyOf\":[{\"type\":\"string\",\"format\":\"decimal\"},"
+                        + "{\"type\":\"string\",\"format\":\"non-decimal\"},{\"type\":\"null\"}]}"),
+                "/properties/f", "{\"anyOf\":[{\"bsonType\":\"decimal\"},"
+                        + "{\"type\":\"string\",\"minLength\":1},{\"type\":\"null\"}]}");
+        expectEquals("non-decimal -> non-empty string",
+                field("{\"type\":\"string\",\"format\":\"non-decimal\"}"),
+                "/properties/f", "{\"type\":\"string\",\"minLength\":1}");
+        expectEquals("nullable non-decimal keeps type array",
+                field("{\"type\":[\"string\",\"null\"],\"format\":\"non-decimal\"}"),
+                "/properties/f", "{\"type\":[\"string\",\"null\"],\"minLength\":1}");
+        expectEquals("non-decimal keeps caller's minLength",
+                field("{\"type\":\"string\",\"format\":\"non-decimal\",\"minLength\":3}"),
+                "/properties/f", "{\"type\":\"string\",\"minLength\":3}");
+        expectThrows("non-decimal on type number rejected",
+                field("{\"type\":\"number\",\"format\":\"non-decimal\"}"));
+        expectThrows("empty branch + non-decimal rejected",
+                field("{\"type\":\"string\",\"format\":\"non-decimal\",\"pattern\":\"^([A-Z]+|)$\"}"));
+
         // --- empty regex branch on a format field is an error -------------
         expectThrows("empty branch + date-time rejected",
                 field("{\"type\":\"string\",\"format\":\"date-time\",\"pattern\":\"^(\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}Z|)$\"}"));

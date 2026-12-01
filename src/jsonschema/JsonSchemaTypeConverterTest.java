@@ -57,6 +57,40 @@ public final class JsonSchemaTypeConverterTest {
                 java.util.List.of(1L, 2L));
         expectNumberThrows("int64 out of range",  int64, "99999999999999999999");
 
+        // --- anyOf with a decimal branch --------------------------------
+        String decimalOrFull = "{\"anyOf\":[{\"type\":\"string\",\"format\":\"decimal\"},"
+                + "{\"enum\":[\"FULL\"]},{\"type\":\"null\"}]}";
+        expectValue("anyOf", "decimal|enum: number",   decimalOrFull, "\"25.00\"", BigDecimal.class, new BigDecimal("25.00"));
+        expectValue("anyOf", "decimal|enum: listed",   decimalOrFull, "\"FULL\"",  String.class, "FULL");
+        expectValue("anyOf", "decimal|enum: null",     decimalOrFull, "null",      null, null);
+        expectValueThrows("anyOf", "decimal|enum: unlisted", decimalOrFull, "\"N/A\"");
+        expectValueThrows("anyOf", "decimal|enum: empty",    decimalOrFull, "\"\"");
+
+        String decimalOrText = "{\"anyOf\":[{\"type\":\"string\",\"format\":\"decimal\"},"
+                + "{\"type\":\"string\",\"format\":\"non-decimal\"}]}";
+        expectValue("anyOf", "decimal|non-decimal: number", decimalOrText, "\"25.00\"", BigDecimal.class, new BigDecimal("25.00"));
+        expectValue("anyOf", "decimal|non-decimal: text",   decimalOrText, "\"N/A\"",   String.class, "N/A");
+        // The documented pitfall: a malformed number silently stays a string.
+        expectValue("anyOf", "decimal|non-decimal: 1,250.00", decimalOrText, "\"1,250.00\"", String.class, "1,250.00");
+        expectValueThrows("anyOf", "decimal|non-decimal: empty", decimalOrText, "\"\"");
+
+        expectValue("anyOf", "branch via $ref",
+                "{\"anyOf\":[{\"$ref\":\"#/$defs/money\"},{\"enum\":[\"FULL\"]}]}", "\"9.99\"",
+                BigDecimal.class, new BigDecimal("9.99"));
+        expectValue("anyOf", "inside array items",
+                "{\"type\":\"array\",\"items\":" + decimalOrFull + "}", "[\"1.5\",\"FULL\"]",
+                java.util.List.class, java.util.List.of(new BigDecimal("1.5"), "FULL"));
+        expectValue("anyOf", "object branch still walked",
+                "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"format\":\"decimal\"}}},"
+                        + "{\"type\":\"string\",\"format\":\"decimal\"}]}", "{\"a\":\"1.5\"}",
+                Map.class, Map.of("a", new BigDecimal("1.5")));
+
+        // --- non-decimal outside an anyOf: checked, never converted -----
+        String nonDecimal = "{\"type\":\"string\",\"format\":\"non-decimal\"}";
+        expectValue("non-decimal", "text stays string", nonDecimal, "\"N/A\"", String.class, "N/A");
+        expectValueThrows("non-decimal", "number rejected", nonDecimal, "\"12\"");
+        expectValueThrows("non-decimal", "empty rejected",  nonDecimal, "\"\"");
+
         System.out.printf("%n%d passed, %d failed%n", passed, failed);
         if (failed > 0) System.exit(1);
     }
@@ -87,35 +121,46 @@ public final class JsonSchemaTypeConverterTest {
      */
     private static void expectNumber(String label, String fieldSchema, String valueJson,
                                      Class<?> expectedType, Object expected) {
+        expectValue("int64", label, fieldSchema, valueJson, expectedType, expected);
+    }
+
+    private static void expectNumberThrows(String label, String fieldSchema, String valueJson) {
+        expectValueThrows("int64", label, fieldSchema, valueJson);
+    }
+
+    private static void expectValue(String tag, String label, String fieldSchema, String valueJson,
+                                    Class<?> expectedType, Object expected) {
         try {
             Map<String, Object> doc = JsonSchemaTypeConverter.convertJson(
                     "{\"n\":" + valueJson + "}", numberSchema(fieldSchema));
             Object actual = doc.get("n");
             boolean typeOk = expectedType == null ? actual == null : expectedType.isInstance(actual);
             if (typeOk && java.util.Objects.equals(expected, actual)) {
-                pass("[int64] %-30s -> %s", label, describe(actual));
+                pass("[%s] %-30s -> %s", tag, label, describe(actual));
             } else {
-                fail("[int64] %-30s expected %s but got %s", label, expected, describe(actual));
+                fail("[%s] %-30s expected %s but got %s", tag, label, expected, describe(actual));
             }
         } catch (Exception e) {
-            fail("[int64] %-30s threw: %s", label, e.getMessage());
+            fail("[%s] %-30s threw: %s", tag, label, e.getMessage());
         }
     }
 
-    private static void expectNumberThrows(String label, String fieldSchema, String valueJson) {
+    private static void expectValueThrows(String tag, String label, String fieldSchema, String valueJson) {
         try {
             JsonSchemaTypeConverter.convertJson("{\"n\":" + valueJson + "}", numberSchema(fieldSchema));
-            fail("[int64] %-30s expected to throw but succeeded", label);
+            fail("[%s] %-30s expected to throw but succeeded", tag, label);
         } catch (IllegalArgumentException e) {
-            pass("[int64] %-30s rejected: %s", label, e.getMessage());
+            pass("[%s] %-30s rejected: %s", tag, label, e.getMessage());
         } catch (Exception e) {
-            fail("[int64] %-30s expected IllegalArgumentException, got %s: %s",
-                    label, e.getClass().getSimpleName(), e.getMessage());
+            fail("[%s] %-30s expected IllegalArgumentException, got %s: %s",
+                    tag, label, e.getClass().getSimpleName(), e.getMessage());
         }
     }
 
+    /** Object schema with {@code fieldSchema} at "n" and a reusable "money" definition. */
     private static String numberSchema(String fieldSchema) {
-        return "{\"type\":\"object\",\"properties\":{\"n\":" + fieldSchema + "}}";
+        return "{\"$defs\":{\"money\":{\"type\":\"string\",\"format\":\"decimal\"}},"
+                + "\"type\":\"object\",\"properties\":{\"n\":" + fieldSchema + "}}";
     }
 
     private static String describe(Object o) {

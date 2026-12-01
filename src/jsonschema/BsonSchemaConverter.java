@@ -26,13 +26,19 @@ import java.util.regex.PatternSyntaxException;
  *   - {"type":"integer"} becomes {"bsonType":"int"} (32 bit), and
  *     {"type":"integer","format":"int64"} becomes {"bsonType":"long"}.
  *     "int64" on any other type is rejected.
+ *   - {"type":"string","format":"non-decimal"} (the open-ended string branch
+ *     next to a decimal branch in an anyOf) becomes
+ *     {"type":"string","minLength":1}: such values must be non-empty.
+ *   - anyOf branches are converted like any other subschema, so
+ *     {"anyOf":[{"type":"string","format":"decimal"},{"enum":["FULL"]}]}
+ *     becomes {"anyOf":[{"bsonType":"decimal"},{"enum":["FULL"]}]}.
  *   - All $ref pointers (internal, e.g. "#/$defs/foo") are resolved and
  *     inlined; the $defs / definitions blocks are dropped from the output.
  *   - Meta keywords ($schema, $id, $comment, $anchor, $dynamicAnchor) are
  *     dropped because MongoDB's $jsonSchema validator does not accept them.
  *   - An empty "required": [] (legal since draft-06, rejected by MongoDB's
  *     draft-04 based validator) is dropped; it constrains nothing.
- *   - A format field (date-time, date, decimal, boolean) whose "pattern"
+ *   - A format field (date-time, date, decimal, boolean, non-decimal) whose "pattern"
  *     admits the empty string, e.g. "^(\\d{4}-\\d{2}-\\d{2}|)$", is rejected.
  *     Empty strings are never valid for format fields; absent values must be
  *     declared as {"type": ["string", "null"], ...} and sent as null.
@@ -92,6 +98,17 @@ public final class BsonSchemaConverter {
     private static final Map<String, String> FORMAT_TO_PATTERN = Map.of(
             "date", "^\\d{4}-\\d{2}-\\d{2}$"
     );
+
+    /** (type=string, format=X) -> minLength. A non-decimal value is any
+     *  non-empty string; MongoDB has no format keyword, so we say so directly. */
+    private static final Map<String, Integer> FORMAT_TO_MIN_LENGTH = Map.of(
+            "non-decimal", 1
+    );
+
+    /** True for formats that stay strings in BSON but get an injected constraint. */
+    private static boolean isStringFormat(String format) {
+        return FORMAT_TO_PATTERN.containsKey(format) || FORMAT_TO_MIN_LENGTH.containsKey(format);
+    }
 
     private BsonSchemaConverter() {
     }
@@ -216,7 +233,7 @@ public final class BsonSchemaConverter {
             JsonNode formatNode = node.get("format");
             String formatText = (formatNode != null && formatNode.isTextual()) ? formatNode.asText() : null;
             if (formatText != null
-                    && (FORMAT_TO_BSON_TYPE.containsKey(formatText) || FORMAT_TO_PATTERN.containsKey(formatText))
+                    && (FORMAT_TO_BSON_TYPE.containsKey(formatText) || isStringFormat(formatText))
                     && !isTypeOrTypeNullable(typeNode, "string")) {
                 throw new IllegalArgumentException(
                         "format \"" + formatText + "\" requires type \"string\" or [\"string\", \"null\"], "
@@ -242,7 +259,7 @@ public final class BsonSchemaConverter {
             // empty branch would be silently dropped (bsonType branches) or would
             // let "" into MongoDB (date branch), so make the conflict an error.
             if (formatText != null
-                    && (FORMAT_TO_BSON_TYPE.containsKey(formatText) || FORMAT_TO_PATTERN.containsKey(formatText))
+                    && (FORMAT_TO_BSON_TYPE.containsKey(formatText) || isStringFormat(formatText))
                     && patternAdmitsEmpty(node)) {
                 throw new IllegalArgumentException(
                         "format \"" + formatText + "\" field has a pattern that admits the empty string ("
@@ -306,16 +323,20 @@ public final class BsonSchemaConverter {
 
             if (declaresType(typeNode, "string") && formatNode != null && formatNode.isTextual()) {
                 String pattern = FORMAT_TO_PATTERN.get(formatNode.asText());
-                if (pattern != null) {
+                Integer minLength = FORMAT_TO_MIN_LENGTH.get(formatNode.asText());
+                if (pattern != null || minLength != null) {
                     ObjectNode result = MAPPER.createObjectNode();
                     for (Map.Entry<String, JsonNode> e : node.properties()) {
                         String k = e.getKey();
                         if (DROP.contains(k) || isEmptyRequired(k, e.getValue())) continue; // drops "format"
                         result.set(k, walkValue(k, e.getValue(), refDepth));
                     }
-                    // Caller's own pattern wins; only inject if none was supplied.
-                    if (!result.has("pattern")) {
+                    // Caller's own constraint wins; only inject if none was supplied.
+                    if (pattern != null && !result.has("pattern")) {
                         result.put("pattern", pattern);
+                    }
+                    if (minLength != null && !result.has("minLength")) {
+                        result.put("minLength", minLength);
                     }
                     return result;
                 }

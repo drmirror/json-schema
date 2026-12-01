@@ -37,6 +37,18 @@ import java.util.Set;
  * 32 bits (a JSON/EJSON parser yields Integer for those, which the driver
  * would write as BSON int and the {"bsonType": "long"} validator rejects).
  *
+ * { "type": "string", "format": "non-decimal" } is not converted, but a value
+ * that is empty or parses as a decimal is rejected there.
+ *
+ * A string value checked against an anyOf is matched against the branches
+ * together, not branch by branch (see {@link AnyOfListener}). For
+ *
+ *   { "anyOf": [ { "type": "string", "format": "decimal" },
+ *                { "enum": [ "FULL" ] } ] }
+ *
+ * "25.00" becomes a BigDecimal and "FULL" stays a String. A value that no
+ * branch accepts is rejected.
+ *
  * Schema features such as $ref, properties, items, additionalProperties,
  * allOf/anyOf/oneOf are handled by delegating schema traversal to the
  * networknt json-schema-validator library: $ref nodes are resolved before
@@ -71,6 +83,9 @@ public final class JsonSchemaTypeConverter {
         // We listen on "type" because every subschema we care about declares one,
         // and the walker fires this listener with the resolved (post-$ref) schema node.
         config.addKeywordWalkListener("type", new ConversionListener(conversions));
+        // String values under an anyOf are decided across all branches at once;
+        // that listener skips the per-branch walk for them.
+        config.addKeywordWalkListener("anyOf", new AnyOfListener(conversions, schema));
 
         JsonSchema jsonSchema = factory.getSchema(schema, config);
         jsonSchema.walk(shadow, false);
@@ -129,21 +144,12 @@ public final class JsonSchemaTypeConverter {
             String value = dataNode.asText();
             Object converted;
             try {
-                converted = switch (format) {
-                    case "date-time" -> parseDateTime(value);
-                    case "decimal"   -> new BigDecimal(value);
-                    case "boolean"   -> parseBoolean(value);
-                    default          -> null;
-                };
+                converted = convertFormat(format, value);
             } catch (RuntimeException e) {
-                String hint = value.isEmpty()
-                        ? " (empty strings are not supported for format fields; send null for an absent"
-                          + " value and declare \"type\": [\"string\", \"null\"] in the schema)"
-                        : "";
                 throw new IllegalArgumentException(
                         "cannot convert value \"" + value + "\" at "
                                 + walkEvent.getInstanceLocation()
-                                + " to format \"" + format + "\": " + e.getMessage() + hint, e);
+                                + " to format \"" + format + "\": " + e.getMessage() + emptyHint(value), e);
             }
 
             if (converted != null) {
@@ -168,6 +174,153 @@ public final class JsonSchemaTypeConverter {
         }
     }
 
+    /**
+     * Decides a string value against all branches of an anyOf at once. The
+     * per-branch "type" listener cannot do that: it would reject "FULL" in the
+     * decimal branch without knowing that an enum branch accepts it.
+     *
+     * Branches that convert (string + date-time / decimal / boolean) are tried
+     * first, in order; the first that parses wins. Otherwise the value stays a
+     * String if some branch accepts it as one: an enum that lists it, a
+     * non-decimal branch (non-empty, does not parse as a decimal), or any other
+     * branch that admits strings. If no branch accepts it, the value is rejected.
+     * Non-string values (objects, arrays, numbers) are left to the normal walk.
+     */
+    private static final class AnyOfListener implements JsonSchemaWalkListener {
+        private static final int MAX_REF_HOPS = 32;
+
+        private final List<Conversion> conversions;
+        private final JsonNode root;
+
+        AnyOfListener(List<Conversion> conversions, JsonNode root) {
+            this.conversions = conversions;
+            this.root = root;
+        }
+
+        @Override
+        public WalkFlow onWalkStart(WalkEvent walkEvent) {
+            JsonNode dataNode = walkEvent.getInstanceNode();
+            if (dataNode == null || !dataNode.isTextual()) return WalkFlow.CONTINUE;
+            JsonNode schemaNode = walkEvent.getSchema().getSchemaNode();
+            JsonNode anyOf = schemaNode == null ? null : schemaNode.get("anyOf");
+            if (anyOf == null || !anyOf.isArray()) return WalkFlow.CONTINUE;
+
+            String value = dataNode.asText();
+            List<String> reasons = new ArrayList<>();
+            List<JsonNode> branches = new ArrayList<>();
+            for (JsonNode raw : anyOf) branches.add(resolve(raw));
+
+            for (JsonNode branch : branches) {
+                String format = convertingFormat(branch);
+                if (format == null) continue;
+                try {
+                    conversions.add(new Conversion(walkEvent.getInstanceLocation(), convertFormat(format, value)));
+                    return WalkFlow.SKIP;
+                } catch (RuntimeException e) {
+                    reasons.add("format \"" + format + "\": " + e.getMessage());
+                }
+            }
+            for (JsonNode branch : branches) {
+                if (acceptsAsString(branch, value, reasons)) return WalkFlow.SKIP;
+            }
+            throw new IllegalArgumentException(
+                    "value \"" + value + "\" at " + walkEvent.getInstanceLocation()
+                            + " matches no branch of anyOf (" + String.join("; ", reasons) + ")"
+                            + emptyHint(value));
+        }
+
+        @Override
+        public void onWalkEnd(WalkEvent walkEvent, Set<ValidationMessage> validationMessages) {
+        }
+
+        /** Follows internal "#/..." $refs; anything unresolvable is returned as is. */
+        private JsonNode resolve(JsonNode node) {
+            for (int i = 0; i < MAX_REF_HOPS && node != null && node.isObject(); i++) {
+                JsonNode ref = node.get("$ref");
+                if (ref == null || !ref.isTextual() || !ref.asText().startsWith("#")) return node;
+                JsonNode target = ref.asText().equals("#") ? root : root.at(ref.asText().substring(1));
+                if (target.isMissingNode()) return node;
+                node = target;
+            }
+            return node;
+        }
+
+        /** The format if {@code branch} converts strings to another Java type, else null. */
+        private static String convertingFormat(JsonNode branch) {
+            if (branch == null || !branch.isObject() || !declaresType(branch.get("type"), "string")) return null;
+            JsonNode format = branch.get("format");
+            if (format == null || !format.isTextual()) return null;
+            return CONVERTING_FORMATS.contains(format.asText()) ? format.asText() : null;
+        }
+
+        private static boolean acceptsAsString(JsonNode branch, String value, List<String> reasons) {
+            if (branch == null) return false;
+            if (branch.isBoolean()) return branch.asBoolean();
+            if (!branch.isObject()) return false;
+            JsonNode enumNode = branch.get("enum");
+            if (enumNode != null && enumNode.isArray()) {
+                for (JsonNode e : enumNode) {
+                    if (e.isTextual() && e.asText().equals(value)) return true;
+                }
+                reasons.add("not one of enum " + enumNode);
+                return false;
+            }
+            JsonNode typeNode = branch.get("type");
+            if (typeNode != null && !declaresType(typeNode, "string")) return false;
+            JsonNode format = branch.get("format");
+            if (format != null && format.isTextual()) {
+                if (CONVERTING_FORMATS.contains(format.asText())) return false; // tried above
+                if ("non-decimal".equals(format.asText())) {
+                    try {
+                        checkNonDecimal(value);
+                    } catch (IllegalArgumentException e) {
+                        reasons.add("format \"non-decimal\": " + e.getMessage());
+                        return false;
+                    }
+                }
+            }
+            return true; // plain string, other formats, untyped: MongoDB validates the rest
+        }
+    }
+
+    /** Formats whose string values are replaced by another Java type. */
+    private static final Set<String> CONVERTING_FORMATS = Set.of("date-time", "decimal", "boolean");
+
+    /**
+     * Converts {@code value} for a string {@code format}. Returns null when the
+     * format needs no conversion; throws when the value does not fit the format.
+     */
+    private static Object convertFormat(String format, String value) {
+        return switch (format) {
+            case "date-time"   -> parseDateTime(value);
+            case "decimal"     -> parseDecimal(value);
+            case "boolean"     -> parseBoolean(value);
+            case "non-decimal" -> {
+                checkNonDecimal(value);
+                yield null;
+            }
+            default            -> null;
+        };
+    }
+
+    /** A non-decimal value must be non-empty and must not parse as a decimal. */
+    private static void checkNonDecimal(String value) {
+        if (value.isEmpty()) throw new IllegalArgumentException("empty string");
+        try {
+            new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            return;
+        }
+        throw new IllegalArgumentException("value parses as a decimal");
+    }
+
+    private static String emptyHint(String value) {
+        return value.isEmpty()
+                ? " (empty strings are not supported for format fields; send null for an absent"
+                  + " value and declare \"type\": [\"string\", \"null\"] in the schema)"
+                : "";
+    }
+
     private static boolean declaresType(JsonNode typeNode, String name) {
         if (typeNode == null) return false;
         if (typeNode.isTextual()) return name.equals(typeNode.asText());
@@ -177,6 +330,15 @@ public final class JsonSchemaTypeConverter {
             }
         }
         return false;
+    }
+
+    private static BigDecimal parseDecimal(String value) {
+        try {
+            return new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            // BigDecimal's own messages are often null or opaque ("Character t is neither ...").
+            throw new IllegalArgumentException("not a decimal number", e);
+        }
     }
 
     private static Boolean parseBoolean(String value) {

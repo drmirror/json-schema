@@ -17,6 +17,23 @@ import java.util.Set;
  *         The format already implies the textual shape (and, for date-time /
  *         decimal / boolean, the value stops being a string in BSON), so a
  *         pattern next to it is at best redundant and at worst contradictory.
+ * Rule 2: a field must not declare more than one non-null type in a "type"
+ *         array, e.g. ["string", "number"]; values of several types must be
+ *         specified as clauses of an anyOf.
+ * Rule 3: "const" must not be used; MongoDB does not support it. Use a
+ *         one-element "enum" instead.
+ * Rule 4: an "enum" that is a branch of an anyOf must list only non-empty
+ *         strings (null belongs in a separate {"type": "null"} branch).
+ * Rule 5: in an anyOf that has a {"format": "decimal"} branch, every other
+ *         string branch must either list its values in an "enum" or use
+ *         {"format": "non-decimal"}; a bare {"type": "string"} branch would
+ *         compete with the decimal branch for the same values.
+ * Rule 6: {"format": "non-decimal"} may only appear as a branch of an anyOf
+ *         that also has a decimal branch (or as a $defs / definitions entry
+ *         that such a branch references).
+ *
+ * For rules 4 and 5, anyOf branches that are internal $refs ("#/...") are
+ * resolved to classify them; the violation is reported at the branch.
  *
  * The walker visits every subschema position: properties, patternProperties,
  * additionalProperties, items / prefixItems, contains, allOf / anyOf / oneOf,
@@ -51,6 +68,19 @@ public final class SchemaGuidelineChecker {
     public static final String RULE_1_MESSAGE =
             "both \"format\" and \"pattern\" are set; use one or the other (guideline rule 1)";
 
+    public static final String RULE_2_MESSAGE =
+            "more than one non-null type in \"type\"; specify each type as a clause of an anyOf (guideline rule 2)";
+    public static final String RULE_3_MESSAGE =
+            "\"const\" is not supported by MongoDB; use a one-element \"enum\" instead (guideline rule 3)";
+    public static final String RULE_4_MESSAGE =
+            "an \"enum\" branch of an anyOf must list only non-empty strings (guideline rule 4)";
+    public static final String RULE_5_MESSAGE =
+            "string branch next to a decimal branch must list its values in an \"enum\" or use"
+                    + " \"format\": \"non-decimal\" (guideline rule 5)";
+    public static final String RULE_6_MESSAGE =
+            "\"format\": \"non-decimal\" is only allowed as a branch of an anyOf that also has a"
+                    + " \"format\": \"decimal\" branch (guideline rule 6)";
+
     /** One offending field: its JSON pointer within the schema and the rule message. */
     public record Violation(String pointer, String message) {
         @Override
@@ -65,7 +95,7 @@ public final class SchemaGuidelineChecker {
     /** Returns every violation found in {@code schema}, in document order; empty if the schema is clean. */
     public static List<Violation> check(JsonNode schema) {
         List<Violation> out = new ArrayList<>();
-        walk(schema, "", out);
+        new Walker(schema, out).walk(schema, "", false);
         return out;
     }
 
@@ -74,46 +104,143 @@ public final class SchemaGuidelineChecker {
         return check(MAPPER.readTree(schemaJson));
     }
 
-    private static void walk(JsonNode node, String pointer, List<Violation> out) {
-        if (node == null || !node.isObject()) return; // boolean schemas, nulls
+    private static final class Walker {
+        private static final int MAX_REF_HOPS = 32;
 
-        if (node.has("format") && node.has("pattern")) {
-            out.add(new Violation(pointer, RULE_1_MESSAGE));
+        private final JsonNode root;
+        private final List<Violation> out;
+
+        Walker(JsonNode root, List<Violation> out) {
+            this.root = root;
+            this.out = out;
         }
 
-        for (Map.Entry<String, JsonNode> e : node.properties()) {
-            String keyword = e.getKey();
-            JsonNode value = e.getValue();
-            String childPointer = pointer + "/" + escape(keyword);
+        /** {@code nonDecimalAllowed}: this position may carry format non-decimal (rule 6). */
+        void walk(JsonNode node, String pointer, boolean nonDecimalAllowed) {
+            if (node == null || !node.isObject()) return; // boolean schemas, nulls
 
-            if (SUBSCHEMA_MAP.contains(keyword) && value.isObject()) {
-                for (Map.Entry<String, JsonNode> m : value.properties()) {
-                    walk(m.getValue(), childPointer + "/" + escape(m.getKey()), out);
-                }
-            } else if (SUBSCHEMA_ARRAY.contains(keyword) && value.isArray()) {
-                walkArray(value, childPointer, out);
-            } else if (SINGLE_SUBSCHEMA.contains(keyword)) {
-                if (value.isArray()) {
-                    walkArray(value, childPointer, out); // legacy tuple-form "items"
-                } else {
-                    walk(value, childPointer, out);
-                }
-            } else if (keyword.equals("dependencies") && value.isObject()) {
-                // draft-04/07: value is either a property-name array or a subschema.
-                for (Map.Entry<String, JsonNode> m : value.properties()) {
-                    if (m.getValue().isObject()) {
-                        walk(m.getValue(), childPointer + "/" + escape(m.getKey()), out);
+            if (node.has("format") && node.has("pattern")) {
+                out.add(new Violation(pointer, RULE_1_MESSAGE));
+            }
+            if (nonNullTypeCount(node.get("type")) > 1) {
+                out.add(new Violation(pointer, RULE_2_MESSAGE));
+            }
+            if (node.has("const")) {
+                out.add(new Violation(pointer, RULE_3_MESSAGE));
+            }
+            if (hasFormat(node, "non-decimal") && !nonDecimalAllowed) {
+                out.add(new Violation(pointer, RULE_6_MESSAGE));
+            }
+
+            for (Map.Entry<String, JsonNode> e : node.properties()) {
+                String keyword = e.getKey();
+                JsonNode value = e.getValue();
+                String childPointer = pointer + "/" + escape(keyword);
+
+                if (SUBSCHEMA_MAP.contains(keyword) && value.isObject()) {
+                    boolean isDefs = keyword.equals("$defs") || keyword.equals("definitions");
+                    for (Map.Entry<String, JsonNode> m : value.properties()) {
+                        walk(m.getValue(), childPointer + "/" + escape(m.getKey()), isDefs);
+                    }
+                } else if (keyword.equals("anyOf") && value.isArray()) {
+                    boolean hasDecimal = checkAnyOf(value, childPointer);
+                    walkArray(value, childPointer, hasDecimal);
+                } else if (SUBSCHEMA_ARRAY.contains(keyword) && value.isArray()) {
+                    walkArray(value, childPointer, false);
+                } else if (SINGLE_SUBSCHEMA.contains(keyword)) {
+                    if (value.isArray()) {
+                        walkArray(value, childPointer, false); // legacy tuple-form "items"
+                    } else {
+                        walk(value, childPointer, false);
+                    }
+                } else if (keyword.equals("dependencies") && value.isObject()) {
+                    // draft-04/07: value is either a property-name array or a subschema.
+                    for (Map.Entry<String, JsonNode> m : value.properties()) {
+                        if (m.getValue().isObject()) {
+                            walk(m.getValue(), childPointer + "/" + escape(m.getKey()), false);
+                        }
                     }
                 }
             }
         }
+
+        private void walkArray(JsonNode array, String pointer, boolean nonDecimalAllowed) {
+            int i = 0;
+            for (JsonNode item : array) {
+                walk(item, pointer + "/" + i++, nonDecimalAllowed);
+            }
+        }
+
+        /** Applies rules 4 and 5 to the branches of an anyOf; returns whether it has a decimal branch. */
+        private boolean checkAnyOf(JsonNode anyOf, String pointer) {
+            List<JsonNode> branches = new ArrayList<>();
+            boolean hasDecimal = false;
+            for (JsonNode raw : anyOf) {
+                JsonNode branch = resolve(raw);
+                branches.add(branch);
+                if (hasFormat(branch, "decimal")) hasDecimal = true;
+            }
+            for (int i = 0; i < branches.size(); i++) {
+                JsonNode branch = branches.get(i);
+                if (branch == null || !branch.isObject()) continue;
+                String branchPointer = pointer + "/" + i;
+                JsonNode enumNode = branch.get("enum");
+                if (enumNode != null && !allNonEmptyStrings(enumNode)) {
+                    out.add(new Violation(branchPointer, RULE_4_MESSAGE));
+                }
+                if (hasDecimal && enumNode == null && !branch.has("format")
+                        && declaresType(branch.get("type"), "string")) {
+                    out.add(new Violation(branchPointer, RULE_5_MESSAGE));
+                }
+            }
+            return hasDecimal;
+        }
+
+        /** Follows internal "#/..." $refs; anything unresolvable is returned as is. */
+        private JsonNode resolve(JsonNode node) {
+            for (int i = 0; i < MAX_REF_HOPS && node != null && node.isObject(); i++) {
+                JsonNode ref = node.get("$ref");
+                if (ref == null || !ref.isTextual() || !ref.asText().startsWith("#")) return node;
+                JsonNode target = ref.asText().equals("#") ? root : root.at(ref.asText().substring(1));
+                if (target.isMissingNode()) return node;
+                node = target;
+            }
+            return node;
+        }
     }
 
-    private static void walkArray(JsonNode array, String pointer, List<Violation> out) {
-        int i = 0;
-        for (JsonNode item : array) {
-            walk(item, pointer + "/" + i++, out);
+    private static boolean hasFormat(JsonNode node, String format) {
+        if (node == null || !node.isObject()) return false;
+        JsonNode f = node.get("format");
+        return f != null && f.isTextual() && format.equals(f.asText());
+    }
+
+    private static int nonNullTypeCount(JsonNode typeNode) {
+        if (typeNode == null || !typeNode.isArray()) return 0;
+        int n = 0;
+        for (JsonNode t : typeNode) {
+            if (!(t.isTextual() && "null".equals(t.asText()))) n++;
         }
+        return n;
+    }
+
+    private static boolean declaresType(JsonNode typeNode, String name) {
+        if (typeNode == null) return false;
+        if (typeNode.isTextual()) return name.equals(typeNode.asText());
+        if (typeNode.isArray()) {
+            for (JsonNode t : typeNode) {
+                if (t.isTextual() && name.equals(t.asText())) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean allNonEmptyStrings(JsonNode enumNode) {
+        if (!enumNode.isArray()) return false;
+        for (JsonNode v : enumNode) {
+            if (!v.isTextual() || v.asText().isEmpty()) return false;
+        }
+        return true;
     }
 
     /** RFC 6901 token escaping. */

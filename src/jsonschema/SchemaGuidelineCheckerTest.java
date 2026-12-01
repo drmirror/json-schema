@@ -7,6 +7,11 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static jsonschema.SchemaGuidelineChecker.RULE_1_MESSAGE;
+import static jsonschema.SchemaGuidelineChecker.RULE_2_MESSAGE;
+import static jsonschema.SchemaGuidelineChecker.RULE_3_MESSAGE;
+import static jsonschema.SchemaGuidelineChecker.RULE_4_MESSAGE;
+import static jsonschema.SchemaGuidelineChecker.RULE_5_MESSAGE;
+import static jsonschema.SchemaGuidelineChecker.RULE_6_MESSAGE;
 import static jsonschema.SchemaGuidelineChecker.Violation;
 
 /**
@@ -61,6 +66,65 @@ public final class SchemaGuidelineCheckerTest {
                 """,
                 List.of("/$defs/Stamp", "/properties/list/items", "/properties/x/anyOf/1"));
 
+        // --- rules 2-6: multi-typed fields and anyOf ------------------------
+        expectRules("clean anyOf: decimal|enum|null, decimal|non-decimal, $defs",
+                """
+                {"type":"object",
+                 "$defs":{"Text":{"type":"string","format":"non-decimal"}},
+                 "properties":{
+                   "a":{"anyOf":[{"type":"string","format":"decimal"},{"enum":["FULL"]},{"type":"null"}]},
+                   "b":{"anyOf":[{"type":"string","format":"decimal"},{"type":"string","format":"non-decimal"}]},
+                   "c":{"anyOf":[{"type":"string","format":"decimal"},{"$ref":"#/$defs/Text"}]},
+                   "d":{"type":["string","null"]},
+                   "e":{"enum":["", "X"]}}}
+                """,
+                List.of());
+
+        expectRules("rule 2: two non-null types",
+                """
+                {"type":"object","properties":{"a":{"type":["string","number","null"]}}}
+                """,
+                List.of(new Violation("/properties/a", RULE_2_MESSAGE)));
+
+        expectRules("rule 3: const",
+                """
+                {"type":"object","properties":{"a":{"anyOf":[
+                   {"type":"string","format":"decimal"},{"const":"FULL"}]}}}
+                """,
+                List.of(new Violation("/properties/a/anyOf/1", RULE_3_MESSAGE)));
+
+        expectRules("rule 4: empty / non-string enum values in anyOf",
+                """
+                {"type":"object","properties":{
+                   "a":{"anyOf":[{"type":"string","format":"decimal"},{"enum":["FULL",""]}]},
+                   "b":{"anyOf":[{"type":"string","format":"decimal"},{"enum":["FULL",null]}]}}}
+                """,
+                List.of(new Violation("/properties/a/anyOf/1", RULE_4_MESSAGE),
+                        new Violation("/properties/b/anyOf/1", RULE_4_MESSAGE)));
+
+        expectRules("rule 5: bare string next to decimal (also via $ref)",
+                """
+                {"type":"object",
+                 "$defs":{"Money":{"type":"string","format":"decimal"}},
+                 "properties":{
+                   "a":{"anyOf":[{"type":"string","format":"decimal"},{"type":"string"}]},
+                   "b":{"anyOf":[{"$ref":"#/$defs/Money"},{"type":["string","null"]}]},
+                   "ok":{"anyOf":[{"type":"integer"},{"type":"string"}]}}}
+                """,
+                List.of(new Violation("/properties/a/anyOf/1", RULE_5_MESSAGE),
+                        new Violation("/properties/b/anyOf/1", RULE_5_MESSAGE)));
+
+        expectRules("rule 6: non-decimal without a decimal sibling",
+                """
+                {"type":"object","properties":{
+                   "a":{"type":"string","format":"non-decimal"},
+                   "b":{"anyOf":[{"type":"integer"},{"type":"string","format":"non-decimal"}]},
+                   "c":{"type":"array","items":{"type":"string","format":"non-decimal"}}}}
+                """,
+                List.of(new Violation("/properties/a", RULE_6_MESSAGE),
+                        new Violation("/properties/b/anyOf/1", RULE_6_MESSAGE),
+                        new Violation("/properties/c/items", RULE_6_MESSAGE)));
+
         // --- regression: real ATC schemas known to violate rule 1 ----------
         expectFileFails("edh/backfeed/ProductPayment_schema_v7.json");
         expectFileFails("edh/memberaccums/MemberAccums_Schema_v4+.json");
@@ -78,6 +142,16 @@ public final class SchemaGuidelineCheckerTest {
             pass("%-45s %s", label, expectedPointers.isEmpty() ? "no violations" : pointers);
         } else {
             fail("%-45s expected %s but got %s", label, expectedPointers, actual);
+        }
+    }
+
+    private static void expectRules(String label, String schemaJson, List<Violation> expected) throws Exception {
+        List<Violation> actual = SchemaGuidelineChecker.check(MAPPER.readTree(schemaJson));
+        if (actual.equals(expected)) {
+            pass("%-45s %s", label, expected.isEmpty() ? "no violations"
+                    : expected.stream().map(Violation::pointer).toList());
+        } else {
+            fail("%-45s expected %s but got %s", label, expected, actual);
         }
     }
 

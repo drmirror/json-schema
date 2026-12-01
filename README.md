@@ -49,6 +49,19 @@ document. The conversions it performs:
 | `{"type":"integer"}`                     | `{"bsonType":"int"}` (32 bit) |
 | `{"type":"integer","format":"int64"}`    | `{"bsonType":"long"}` (64 bit) |
 | `{"type":"string","format":"date"}`      | `{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"}` |
+| `{"type":"string","format":"non-decimal"}` | `{"type":"string","minLength":1}` |
+
+`anyOf` branches are converted like any other subschema, so the multi-type
+field from the guidelines
+
+```json
+{ "anyOf": [ { "type": "string", "format": "decimal" }, { "enum": [ "FULL" ] } ] }
+```
+
+becomes `{"anyOf": [{"bsonType": "decimal"}, {"enum": ["FULL"]}]}`. The
+`non-decimal` format is meant for the open-ended text branch of such an
+`anyOf`, when the possible text values are not known. MongoDB has no `format`
+keyword, so it becomes a non-empty string constraint.
 
 Plus these structural behaviours:
 
@@ -122,6 +135,27 @@ the driver would write as BSON `int` and the `{"bsonType":"long"}` validator
 would reject. Values outside the 64-bit range are rejected with an
 `IllegalArgumentException`; plain `{"type":"integer"}` values are left alone.
 
+**anyOf.** A string value under an `anyOf` is decided across all branches at
+once, not branch by branch:
+
+1. Branches that convert (`date-time`, `decimal`, `boolean`) are tried in
+   order; the first one that parses wins. So `"25.00"` becomes a `BigDecimal`.
+2. Otherwise the value stays a `String` if a branch accepts it as one: an
+   `enum` that lists it, a `non-decimal` branch, or any other branch that
+   admits strings (MongoDB checks the details).
+3. Otherwise the value is rejected with an `IllegalArgumentException` that
+   lists why each branch did not match.
+
+Branches given as internal `$ref`s are followed. Non-string values (objects,
+arrays, numbers, `null`) under an `anyOf` are walked as usual, so conversions
+inside object branches still happen.
+
+A `{"type":"string","format":"non-decimal"}` value is never converted. It is
+rejected if it is empty or parses as a decimal. Note that a malformed number
+such as `"1,250.00"` or `"$25.00"` does not parse as a decimal, so under
+`decimal` + `non-decimal` it silently stays a string. That is why the
+guidelines recommend listing the allowed text values in an `enum` instead.
+
 The document and any nested `List`s must be mutable; `Map.of(...)` /
 `List.of(...)` cannot be modified. Values that are already typed (e.g. a `Date`
 parsed from EJSON's `{"$date":...}`) are left alone — the converter only acts
@@ -192,13 +226,21 @@ standard JSON schema before any BSON translation (the translation itself is
 unchanged).
 
 - **Rule 1:** a field declaration must not carry both `format` and `pattern`.
+- **Rule 2:** a `type` array must not list more than one non-null type (e.g. `["string","number"]`); values of several types must be clauses of an `anyOf`.
+- **Rule 3:** `const` must not be used — MongoDB does not support it. Use a one-element `enum`.
+- **Rule 4:** an `enum` that is a branch of an `anyOf` must list only non-empty strings (`null` goes in a separate `{"type":"null"}` branch).
+- **Rule 5:** in an `anyOf` with a `decimal` branch, every other string branch must list its values in an `enum` or use `"format": "non-decimal"`. A bare `{"type":"string"}` would compete with the decimal branch for the same values.
+- **Rule 6:** `"format": "non-decimal"` is only allowed as a branch of an `anyOf` that also has a `decimal` branch, or as a `$defs` / `definitions` entry that such a branch references.
+
+For rules 4 and 5, `anyOf` branches that are internal `$ref`s are resolved to
+classify them; the violation is reported at the branch.
 
 The walker covers `properties`, `patternProperties`, `additionalProperties`,
 `items` / `prefixItems`, `contains`, `allOf` / `anyOf` / `oneOf`, `not`,
 `if` / `then` / `else`, `dependentSchemas`, `propertyNames`, `$defs` and
 `definitions`. Data-carrying keywords (`enum`, `const`, `default`, `examples`)
-are not descended into. One error is reported per offending field, as its JSON
-pointer plus the message
+are not descended into. One error is reported per offending field and rule, as
+its JSON pointer plus a message naming the rule, e.g.
 `both "format" and "pattern" are set; use one or the other (guideline rule 1)`.
 
 **API**
