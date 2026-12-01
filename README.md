@@ -235,7 +235,7 @@ Prints the converted document as pretty JSON.
 
 ### `SchemaGuidelineChecker`
 
-Schema-level checks against the CVS data-modelling guidelines, run on the
+Schema-level checks against the data-modelling guidelines, run on the
 standard JSON schema before any BSON translation (the translation itself is
 unchanged).
 
@@ -289,10 +289,6 @@ On success: `SUCCESS: document was accepted by the MongoDB validator.`. On
 rejection: a pretty-printed multi-line version of MongoDB's
 `schemaRulesNotSatisfied` detail is written to stderr, pinpointing the failing
 property and rule.
-
-Relative paths are resolved against `/Users/andre.spiegel/Downloads/cvs`
-(this base directory is a `private static final` in the source — adjust to
-your own root if you fork). Absolute paths starting with `/` are used verbatim.
 
 **CLI**
 
