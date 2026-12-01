@@ -23,6 +23,9 @@ import java.util.regex.PatternSyntaxException;
  *     {"bsonType":"date"}.
  *   - {"type":"string","format":"decimal"} becomes {"bsonType":"decimal"}.
  *   - {"type":"string","format":"boolean"} becomes {"bsonType":"boolean"}.
+ *   - {"type":"integer"} becomes {"bsonType":"int"} (32 bit), and
+ *     {"type":"integer","format":"int64"} becomes {"bsonType":"long"}.
+ *     "int64" on any other type is rejected.
  *   - All $ref pointers (internal, e.g. "#/$defs/foo") are resolved and
  *     inlined; the $defs / definitions blocks are dropped from the output.
  *   - Meta keywords ($schema, $id, $comment, $anchor, $dynamicAnchor) are
@@ -76,6 +79,11 @@ public final class BsonSchemaConverter {
     /** type=X -> bsonType (applied when "type" is a single textual value). */
     private static final Map<String, String> TYPE_TO_BSON_TYPE = Map.of(
             "integer", "int"
+    );
+
+    /** (type=integer, format=X) -> bsonType, overriding the plain "integer" mapping. */
+    private static final Map<String, String> INTEGER_FORMAT_TO_BSON_TYPE = Map.of(
+            "int64", "long"
     );
 
     /** (type=string, format=X) -> regex pattern.
@@ -215,6 +223,13 @@ public final class BsonSchemaConverter {
                                 + "but schema declares type "
                                 + (typeNode == null ? "(missing)" : typeNode.toString()));
             }
+            if (formatText != null && INTEGER_FORMAT_TO_BSON_TYPE.containsKey(formatText)
+                    && !isTypeOrTypeNullable(typeNode, "integer")) {
+                throw new IllegalArgumentException(
+                        "format \"" + formatText + "\" requires type \"integer\" or [\"integer\", \"null\"], "
+                                + "but schema declares type "
+                                + (typeNode == null ? "(missing)" : typeNode.toString()));
+            }
             // Reject mixed type arrays where a TYPE_TO_BSON_TYPE key appears with non-null partners.
             for (String typeKey : TYPE_TO_BSON_TYPE.keySet()) {
                 if (arrayContainsType(typeNode, typeKey) && !isTypeOrTypeNullable(typeNode, typeKey)) {
@@ -264,6 +279,10 @@ public final class BsonSchemaConverter {
                     break;
                 }
             }
+            if ("int".equals(mappedType) && formatText != null
+                    && INTEGER_FORMAT_TO_BSON_TYPE.containsKey(formatText)) {
+                mappedType = INTEGER_FORMAT_TO_BSON_TYPE.get(formatText);
+            }
             if (mappedType != null) {
                 ObjectNode result = MAPPER.createObjectNode();
                 if (declaresType(typeNode, "null")) {
@@ -277,7 +296,7 @@ public final class BsonSchemaConverter {
                 for (Map.Entry<String, JsonNode> e : node.properties()) {
                     String k = e.getKey();
                     // "pattern" only constrains string instances; once the value is a
-                    // non-string BSON type (e.g. int) it would never match anyway.
+                    // non-string BSON type (e.g. int, long) it would never match anyway.
                     if (k.equals("type") || k.equals("pattern") || DROP.contains(k)
                             || isEmptyRequired(k, e.getValue())) continue;
                     result.set(k, walkValue(k, e.getValue(), refDepth));

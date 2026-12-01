@@ -29,6 +29,14 @@ import java.util.Set;
  *   { "type": "string", "format": "decimal"   } -> java.math.BigDecimal
  *   { "type": "string", "format": "boolean"   } -> java.lang.Boolean
  *
+ * and widens integral numbers to java.lang.Long where the schema says
+ *
+ *   { "type": "integer", "format": "int64" }
+ *
+ * so that they are stored as BSON long even when the value would fit into
+ * 32 bits (a JSON/EJSON parser yields Integer for those, which the driver
+ * would write as BSON int and the {"bsonType": "long"} validator rejects).
+ *
  * Schema features such as $ref, properties, items, additionalProperties,
  * allOf/anyOf/oneOf are handled by delegating schema traversal to the
  * networknt json-schema-validator library: $ref nodes are resolved before
@@ -94,7 +102,7 @@ public final class JsonSchemaTypeConverter {
         @Override
         public WalkFlow onWalkStart(WalkEvent walkEvent) {
             JsonNode dataNode = walkEvent.getInstanceNode();
-            if (dataNode == null || !dataNode.isTextual()) {
+            if (dataNode == null || !(dataNode.isTextual() || dataNode.isIntegralNumber())) {
                 return WalkFlow.CONTINUE;
             }
 
@@ -105,6 +113,15 @@ public final class JsonSchemaTypeConverter {
 
             JsonNode typeNode = schemaNode.get("type");
             JsonNode formatNode = schemaNode.get("format");
+
+            if (dataNode.isIntegralNumber()) {
+                if (formatNode != null && "int64".equals(formatNode.asText())
+                        && declaresType(typeNode, "integer")) {
+                    widenToLong(dataNode, walkEvent);
+                }
+                return WalkFlow.CONTINUE;
+            }
+
             if (!declaresType(typeNode, "string")) return WalkFlow.CONTINUE;
             if (formatNode == null || !formatNode.isTextual()) return WalkFlow.CONTINUE;
 
@@ -133,6 +150,17 @@ public final class JsonSchemaTypeConverter {
                 conversions.add(new Conversion(walkEvent.getInstanceLocation(), converted));
             }
             return WalkFlow.CONTINUE;
+        }
+
+        private void widenToLong(JsonNode dataNode, WalkEvent walkEvent) {
+            if (dataNode.isLong()) return; // already a Long in the document
+            if (!dataNode.canConvertToLong()) {
+                throw new IllegalArgumentException(
+                        "cannot convert value " + dataNode.asText() + " at "
+                                + walkEvent.getInstanceLocation()
+                                + " to format \"int64\": out of 64-bit range");
+            }
+            conversions.add(new Conversion(walkEvent.getInstanceLocation(), dataNode.longValue()));
         }
 
         @Override

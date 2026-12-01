@@ -41,6 +41,22 @@ public final class JsonSchemaTypeConverterTest {
         expectConverts("active", "False", "boolean", Boolean.class);
         expectThrows  ("active", "yes",   "boolean", "not a boolean literal");
 
+        // --- int64 ------------------------------------------------------
+        // Integral numbers are widened to Long, also when they would fit into 32 bits.
+        String int64 = "{\"type\":\"integer\",\"format\":\"int64\"}";
+        expectNumber("int64 small value",        int64, "5",          Long.class, 5L);
+        expectNumber("int64 beyond 32 bit",      int64, "3000000000", Long.class, 3000000000L);
+        expectNumber("int64 negative",           int64, "-42",        Long.class, -42L);
+        expectNumber("int64 nullable",           "{\"type\":[\"integer\",\"null\"],\"format\":\"int64\"}",
+                "7", Long.class, 7L);
+        expectNumber("int64 null stays null",    "{\"type\":[\"integer\",\"null\"],\"format\":\"int64\"}",
+                "null", null, null);
+        expectNumber("plain integer untouched",  "{\"type\":\"integer\"}", "5", Integer.class, 5);
+        expectNumber("int64 inside array items",
+                "{\"type\":\"array\",\"items\":" + int64 + "}", "[1,2]", java.util.List.class,
+                java.util.List.of(1L, 2L));
+        expectNumberThrows("int64 out of range",  int64, "99999999999999999999");
+
         System.out.printf("%n%d passed, %d failed%n", passed, failed);
         if (failed > 0) System.exit(1);
     }
@@ -63,6 +79,51 @@ public final class JsonSchemaTypeConverterTest {
             fail("[%s] %-30s expected conversion to %s but threw: %s",
                     format, value, expectedType.getSimpleName(), e.getMessage());
         }
+    }
+
+    /**
+     * Converts {@code {"n": valueJson}} against a schema with {@code fieldSchema} at "n"
+     * and expects the result to be of {@code expectedType} and equal to {@code expected}.
+     */
+    private static void expectNumber(String label, String fieldSchema, String valueJson,
+                                     Class<?> expectedType, Object expected) {
+        try {
+            Map<String, Object> doc = JsonSchemaTypeConverter.convertJson(
+                    "{\"n\":" + valueJson + "}", numberSchema(fieldSchema));
+            Object actual = doc.get("n");
+            boolean typeOk = expectedType == null ? actual == null : expectedType.isInstance(actual);
+            if (typeOk && java.util.Objects.equals(expected, actual)) {
+                pass("[int64] %-30s -> %s", label, describe(actual));
+            } else {
+                fail("[int64] %-30s expected %s but got %s", label, expected, describe(actual));
+            }
+        } catch (Exception e) {
+            fail("[int64] %-30s threw: %s", label, e.getMessage());
+        }
+    }
+
+    private static void expectNumberThrows(String label, String fieldSchema, String valueJson) {
+        try {
+            JsonSchemaTypeConverter.convertJson("{\"n\":" + valueJson + "}", numberSchema(fieldSchema));
+            fail("[int64] %-30s expected to throw but succeeded", label);
+        } catch (IllegalArgumentException e) {
+            pass("[int64] %-30s rejected: %s", label, e.getMessage());
+        } catch (Exception e) {
+            fail("[int64] %-30s expected IllegalArgumentException, got %s: %s",
+                    label, e.getClass().getSimpleName(), e.getMessage());
+        }
+    }
+
+    private static String numberSchema(String fieldSchema) {
+        return "{\"type\":\"object\",\"properties\":{\"n\":" + fieldSchema + "}}";
+    }
+
+    private static String describe(Object o) {
+        if (o == null) return "null";
+        if (o instanceof java.util.List<?> l) {
+            return l.stream().map(JsonSchemaTypeConverterTest::describe).toList().toString();
+        }
+        return o.getClass().getSimpleName() + "(" + o + ")";
     }
 
     /** Expects conversion to throw {@link IllegalArgumentException}. */

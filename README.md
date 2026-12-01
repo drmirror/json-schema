@@ -46,7 +46,8 @@ document. The conversions it performs:
 | `{"type":"string","format":"date-time"}` | `{"bsonType":"date"}` |
 | `{"type":"string","format":"decimal"}`   | `{"bsonType":"decimal"}` |
 | `{"type":"string","format":"boolean"}`   | `{"bsonType":"bool"}` |
-| `{"type":"integer"}`                     | `{"bsonType":"int"}` |
+| `{"type":"integer"}`                     | `{"bsonType":"int"}` (32 bit) |
+| `{"type":"integer","format":"int64"}`    | `{"bsonType":"long"}` (64 bit) |
 | `{"type":"string","format":"date"}`      | `{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"}` |
 
 Plus these structural behaviours:
@@ -56,6 +57,7 @@ Plus these structural behaviours:
 - Meta keywords `$schema`, `$id`, `$comment`, `$anchor`, `$dynamicAnchor`, plus `example` and (after conversion) `format`, are stripped — MongoDB's `$jsonSchema` doesn't accept them.
 - An empty `"required": []` is dropped. JSON Schema allows it since draft-06 (it constrains nothing), but MongoDB's draft-04 based validator rejects it at collection-creation time with `keyword 'required' cannot be an empty array`. Non-empty `required` arrays pass through unchanged.
 - `pattern` is dropped from any field whose `type` becomes a non-string `bsonType` — once the value is a `Date` / `Decimal128` / `Boolean` / `int`, a regex would never match anyway.
+- `format: int64` is only accepted on `{"type":"integer"}` or `{"type":["integer","null"]}`; on any other (or a missing) type it is rejected with an `IllegalArgumentException`.
 - Nullable variants like `{"type":["string","null"],"format":"decimal"}` are accepted and emit `{"bsonType":["decimal","null"]}`. Mixed arrays such as `["string","integer"]` are rejected with an `IllegalArgumentException` — the BSON equivalent would be genuinely ambiguous.
 - If the top-level schema declares `"additionalProperties": false` but does not mention `_id`, a permissive `"_id": {}` is auto-injected so MongoDB inserts (which always materialise an `_id`) aren't rejected by the validator.
 
@@ -112,6 +114,13 @@ native Java instance **in place** on the `Map<String,Object>`:
 | `{"type":"string","format":"date-time"}` | `java.util.Date` (RFC 3339 — must carry `Z` or a numeric offset) |
 | `{"type":"string","format":"decimal"}`   | `java.math.BigDecimal` |
 | `{"type":"string","format":"boolean"}`   | `java.lang.Boolean` |
+
+In addition, where the schema declares `{"type":"integer","format":"int64"}`,
+integral numbers are widened to `java.lang.Long`, even when they fit into 32
+bits. A JSON or EJSON parser yields an `Integer` for a value such as `5`, which
+the driver would write as BSON `int` and the `{"bsonType":"long"}` validator
+would reject. Values outside the 64-bit range are rejected with an
+`IllegalArgumentException`; plain `{"type":"integer"}` values are left alone.
 
 The document and any nested `List`s must be mutable; `Map.of(...)` /
 `List.of(...)` cannot be modified. Values that are already typed (e.g. a `Date`

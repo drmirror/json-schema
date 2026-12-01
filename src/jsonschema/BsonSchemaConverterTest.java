@@ -52,6 +52,30 @@ public final class BsonSchemaConverterTest {
                 field("{\"type\":[\"string\",\"null\"],\"format\":\"decimal\"}"),
                 "/properties/f", "{\"bsonType\":[\"decimal\",\"null\"]}");
 
+        // --- integers: int (32 bit) by default, long with format int64 -----
+        expectEquals("integer -> int",
+                field("{\"type\":\"integer\"}"),
+                "/properties/f", "{\"bsonType\":\"int\"}");
+        expectEquals("integer int64 -> long",
+                field("{\"type\":\"integer\",\"format\":\"int64\"}"),
+                "/properties/f", "{\"bsonType\":\"long\"}");
+        expectEquals("nullable integer int64 -> [long,null]",
+                field("{\"type\":[\"integer\",\"null\"],\"format\":\"int64\"}"),
+                "/properties/f", "{\"bsonType\":[\"long\",\"null\"]}");
+        expectEquals("int64 keeps numeric constraints",
+                field("{\"type\":\"integer\",\"format\":\"int64\",\"minimum\":0}"),
+                "/properties/f", "{\"bsonType\":\"long\",\"minimum\":0}");
+        expectEquals("int64 via $ref -> long",
+                "{\"$defs\":{\"big\":{\"type\":\"integer\",\"format\":\"int64\"}},"
+                        + "\"type\":\"object\",\"properties\":{\"f\":{\"$ref\":\"#/$defs/big\"}}}",
+                "/properties/f", "{\"bsonType\":\"long\"}");
+        expectThrows("int64 on type string rejected",
+                field("{\"type\":\"string\",\"format\":\"int64\"}"));
+        expectThrows("int64 on type number rejected",
+                field("{\"type\":\"number\",\"format\":\"int64\"}"));
+        expectThrows("int64 without type rejected",
+                field("{\"format\":\"int64\"}"));
+
         // --- empty regex branch on a format field is an error -------------
         expectThrows("empty branch + date-time rejected",
                 field("{\"type\":\"string\",\"format\":\"date-time\",\"pattern\":\"^(\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}Z|)$\"}"));
