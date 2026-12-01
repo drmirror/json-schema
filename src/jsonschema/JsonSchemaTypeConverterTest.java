@@ -1,6 +1,7 @@
 package jsonschema;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.Date;
 import java.util.Map;
 
@@ -30,6 +31,30 @@ public final class JsonSchemaTypeConverterTest {
         expectThrows("createdAt", "2026-04-27T12:00:00",   "date-time", "missing offset");
         expectThrows("createdAt", "2026-04-27T12:00:00.0", "date-time", "missing offset");
         expectThrows("createdAt", "not-a-date",            "date-time", "garbage");
+
+        // Fractional seconds beyond millisecond precision are silently dropped
+        // (truncated, never rounded) -- java.util.Date / BSON dates only carry millis.
+        expectDate("createdAt", "2026-04-27T12:00:00.123Z",          "2026-04-27T12:00:00.123Z");
+        expectDate("createdAt", "2026-04-27T12:00:00.1234Z",         "2026-04-27T12:00:00.123Z");
+        expectDate("createdAt", "2026-04-27T12:00:00.123456Z",       "2026-04-27T12:00:00.123Z");
+        expectDate("createdAt", "2026-04-27T12:00:00.123456789Z",    "2026-04-27T12:00:00.123Z");
+        // No rounding up, not even across a second/day/year boundary.
+        expectDate("createdAt", "2026-04-27T12:00:00.1239Z",         "2026-04-27T12:00:00.123Z");
+        expectDate("createdAt", "2026-04-27T12:00:00.999999999Z",    "2026-04-27T12:00:00.999Z");
+        expectDate("createdAt", "2026-12-31T23:59:59.999999999Z",    "2026-12-31T23:59:59.999Z");
+        // Same with a numeric offset.
+        expectDate("createdAt", "2026-04-27T12:00:00.123456+02:00",  "2026-04-27T10:00:00.123Z");
+        // Before the epoch, dropping digits must still mean "same digits, fewer of them"
+        // (i.e. truncation of the written fraction, not rounding toward zero in epoch millis).
+        expectDate("createdAt", "1969-12-31T23:59:59.999999Z",       "1969-12-31T23:59:59.999Z");
+        expectDate("createdAt", "1960-01-01T00:00:00.0009Z",         "1960-01-01T00:00:00.000Z");
+        // Beyond nanoseconds too: any number of extra digits is dropped (e.g. mainframe picoseconds).
+        expectDate("createdAt", "2026-04-27T12:00:00.1234567890Z",       "2026-04-27T12:00:00.123Z");
+        expectDate("createdAt", "2026-11-24T12:34:56.789123456789Z",     "2026-11-24T12:34:56.789Z");
+        expectDate("createdAt", "2026-11-24T12:34:56.999999999999-04:00", "2026-11-24T16:34:56.999Z");
+        expectDate("createdAt", "1969-12-31T23:59:59.999999999999Z",     "1969-12-31T23:59:59.999Z");
+        // Still requires an offset.
+        expectThrows("createdAt", "2026-04-27T12:00:00.123456789012",  "date-time", "picoseconds but no offset");
 
         // --- decimal ----------------------------------------------------
         expectConverts("amount", "12345.6789", "decimal", BigDecimal.class);
@@ -114,6 +139,27 @@ public final class JsonSchemaTypeConverterTest {
         } catch (Exception e) {
             fail("[%s] %-30s expected conversion to %s but threw: %s",
                     format, value, expectedType.getSimpleName(), e.getMessage());
+        }
+    }
+
+    /**
+     * Expects a date-time conversion to succeed and produce exactly the instant
+     * {@code expectedIso} (compared at millisecond precision).
+     */
+    private static void expectDate(String field, String value, String expectedIso) {
+        long expectedMillis = Instant.parse(expectedIso).toEpochMilli();
+        try {
+            Map<String, Object> doc = JsonSchemaTypeConverter.convertJson(
+                    document(field, value), schema(field, "date-time"));
+            Object actual = doc.get(field);
+            if (actual instanceof Date d && d.getTime() == expectedMillis) {
+                pass("[date-time] %-36s == %s", value, expectedIso);
+            } else {
+                fail("[date-time] %-36s expected %s but got %s", value, expectedIso,
+                        actual instanceof Date d ? d.toInstant().toString() : String.valueOf(actual));
+            }
+        } catch (Exception e) {
+            fail("[date-time] %-36s expected %s but threw: %s", value, expectedIso, e.getMessage());
         }
     }
 

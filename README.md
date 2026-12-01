@@ -137,7 +137,7 @@ native Java instance **in place** on the `Map<String,Object>`:
 
 | Schema | Java type produced |
 |---|---|
-| `{"type":"string","format":"date-time"}` | `java.util.Date` (RFC 3339 — must carry `Z` or a numeric offset) |
+| `{"type":"string","format":"date-time"}` | `java.util.Date` (RFC 3339 — must carry `Z` or a numeric offset; fractional digits beyond the third are dropped, never rounded, however many there are) |
 | `{"type":"string","format":"decimal"}`   | `java.math.BigDecimal` |
 | `{"type":"string","format":"boolean"}`   | `java.lang.Boolean` |
 

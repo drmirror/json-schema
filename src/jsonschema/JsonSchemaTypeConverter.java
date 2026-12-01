@@ -354,7 +354,27 @@ public final class JsonSchemaTypeConverter {
     private static Date parseDateTime(String value) {
         // RFC 3339 date-time: must carry a "Z" suffix or an explicit numeric offset.
         // OffsetDateTime.parse() uses ISO_OFFSET_DATE_TIME, which requires that.
-        return Date.from(OffsetDateTime.parse(value).toInstant());
+        // Date.from() then keeps whole milliseconds and drops the rest (floor,
+        // which for pre-epoch instants still means "same digits, fewer of them").
+        return Date.from(OffsetDateTime.parse(dropExcessFraction(value)).toInstant());
+    }
+
+    /**
+     * Per the guidelines, fractional digits beyond the third are silently
+     * dropped, however many there are. OffsetDateTime accepts at most nine
+     * (nanoseconds), so a mainframe timestamp with picoseconds would be
+     * rejected; cut such a fraction down to nine digits first. Strings with
+     * nine or fewer fractional digits are returned unchanged.
+     */
+    private static String dropExcessFraction(String value) {
+        int t = Math.max(value.indexOf('T'), value.indexOf('t'));
+        if (t < 0) return value;
+        int dot = value.indexOf('.', t);
+        if (dot < 0) return value;
+        int end = dot + 1;
+        while (end < value.length() && value.charAt(end) >= '0' && value.charAt(end) <= '9') end++;
+        if (end - dot - 1 <= 9) return value;
+        return value.substring(0, dot + 10) + value.substring(end);
     }
 
     @SuppressWarnings("unchecked")
