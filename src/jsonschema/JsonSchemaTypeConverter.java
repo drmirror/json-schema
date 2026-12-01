@@ -303,15 +303,19 @@ public final class JsonSchemaTypeConverter {
         };
     }
 
-    /** A non-decimal value must be non-empty and must not parse as a decimal. */
+    private static final java.util.regex.Pattern DECIMAL_PATTERN =
+            java.util.regex.Pattern.compile(BsonSchemaConverter.DECIMAL_PATTERN);
+
+    /**
+     * A non-decimal value must be non-empty and must not look like a number.
+     * Uses the same regex that the BSON schema puts on non-decimal fields, so
+     * the converter and the MongoDB validator agree.
+     */
     private static void checkNonDecimal(String value) {
         if (value.isEmpty()) throw new IllegalArgumentException("empty string");
-        try {
-            new BigDecimal(value);
-        } catch (NumberFormatException e) {
-            return;
+        if (DECIMAL_PATTERN.matcher(value).matches()) {
+            throw new IllegalArgumentException("value is a number; it must be converted to a decimal");
         }
-        throw new IllegalArgumentException("value parses as a decimal");
     }
 
     private static String emptyHint(String value) {

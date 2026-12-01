@@ -28,7 +28,10 @@ import java.util.regex.PatternSyntaxException;
  *     "int64" on any other type is rejected.
  *   - {"type":"string","format":"non-decimal"} (the open-ended string branch
  *     next to a decimal branch in an anyOf) becomes
- *     {"type":"string","minLength":1}: such values must be non-empty.
+ *     {"type":"string","minLength":1,"not":{"pattern":DECIMAL_PATTERN}}:
+ *     such values must be non-empty and must not look like a number. A
+ *     number that was left as a string (instead of being converted to a
+ *     decimal) therefore fails both branches and is rejected by MongoDB.
  *   - anyOf branches are converted like any other subschema, so
  *     {"anyOf":[{"type":"string","format":"decimal"},{"enum":["FULL"]}]}
  *     becomes {"anyOf":[{"bsonType":"decimal"},{"enum":["FULL"]}]}.
@@ -104,6 +107,18 @@ public final class BsonSchemaConverter {
     private static final Map<String, Integer> FORMAT_TO_MIN_LENGTH = Map.of(
             "non-decimal", 1
     );
+
+    /**
+     * Regex for the strings that a "decimal" field parses: plain decimal
+     * notation with optional sign, fraction and exponent, ASCII digits only
+     * (e.g. "25", "-0.5", ".5", "1.", "1.5E+3"). A non-decimal value must not
+     * match it. JsonSchemaTypeConverter uses the same regex for its own
+     * non-decimal check, so the converter and MongoDB agree.
+     */
+    public static final String DECIMAL_PATTERN = "^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$";
+
+    /** (type=string, format=X) -> string must not match DECIMAL_PATTERN. */
+    private static final Set<String> FORMATS_EXCLUDING_DECIMALS = Set.of("non-decimal");
 
     /** True for formats that stay strings in BSON but get an injected constraint. */
     private static boolean isStringFormat(String format) {
@@ -338,6 +353,9 @@ public final class BsonSchemaConverter {
                     if (minLength != null && !result.has("minLength")) {
                         result.put("minLength", minLength);
                     }
+                    if (FORMATS_EXCLUDING_DECIMALS.contains(formatNode.asText())) {
+                        excludeDecimals(result);
+                    }
                     return result;
                 }
             }
@@ -424,6 +442,24 @@ public final class BsonSchemaConverter {
             else if (!"null".equals(s)) return false;
         }
         return hasName;
+    }
+
+    /**
+     * Adds {"not": {"pattern": DECIMAL_PATTERN}}. If the schema already has a
+     * "not" of its own, the exclusion goes into "allOf" instead so that both apply.
+     */
+    private static void excludeDecimals(ObjectNode result) {
+        ObjectNode exclusion = MAPPER.createObjectNode();
+        exclusion.putObject("not").put("pattern", DECIMAL_PATTERN);
+        if (!result.has("not")) {
+            result.setAll(exclusion);
+            return;
+        }
+        JsonNode allOf = result.get("allOf");
+        ArrayNode arr = allOf instanceof ArrayNode a ? a : MAPPER.createArrayNode();
+        if (allOf != null && !(allOf instanceof ArrayNode)) arr.add(allOf);
+        arr.add(exclusion);
+        result.set("allOf", arr);
     }
 
     /** True iff the node carries a textual, compilable "pattern" that matches the empty string. */

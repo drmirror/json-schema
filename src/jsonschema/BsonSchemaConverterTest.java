@@ -3,6 +3,8 @@ package jsonschema;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.util.List;
+
 /**
  * Lightweight self-check for {@link BsonSchemaConverter}.
  *
@@ -84,16 +86,24 @@ public final class BsonSchemaConverterTest {
                 field("{\"anyOf\":[{\"type\":\"string\",\"format\":\"decimal\"},"
                         + "{\"type\":\"string\",\"format\":\"non-decimal\"},{\"type\":\"null\"}]}"),
                 "/properties/f", "{\"anyOf\":[{\"bsonType\":\"decimal\"},"
-                        + "{\"type\":\"string\",\"minLength\":1},{\"type\":\"null\"}]}");
-        expectEquals("non-decimal -> non-empty string",
+                        + "{\"type\":\"string\",\"minLength\":1,\"not\":{\"pattern\":\"" + DEC + "\"}},{\"type\":\"null\"}]}");
+        expectEquals("non-decimal -> non-empty, non-numeric string",
                 field("{\"type\":\"string\",\"format\":\"non-decimal\"}"),
-                "/properties/f", "{\"type\":\"string\",\"minLength\":1}");
+                "/properties/f", "{\"type\":\"string\",\"minLength\":1,\"not\":{\"pattern\":\"" + DEC + "\"}}");
         expectEquals("nullable non-decimal keeps type array",
                 field("{\"type\":[\"string\",\"null\"],\"format\":\"non-decimal\"}"),
-                "/properties/f", "{\"type\":[\"string\",\"null\"],\"minLength\":1}");
+                "/properties/f", "{\"type\":[\"string\",\"null\"],\"minLength\":1,\"not\":{\"pattern\":\"" + DEC + "\"}}");
         expectEquals("non-decimal keeps caller's minLength",
                 field("{\"type\":\"string\",\"format\":\"non-decimal\",\"minLength\":3}"),
-                "/properties/f", "{\"type\":\"string\",\"minLength\":3}");
+                "/properties/f", "{\"type\":\"string\",\"minLength\":3,\"not\":{\"pattern\":\"" + DEC + "\"}}");
+        expectEquals("non-decimal with own not -> exclusion in allOf",
+                field("{\"type\":\"string\",\"format\":\"non-decimal\",\"not\":{\"enum\":[\"X\"]}}"),
+                "/properties/f", "{\"type\":\"string\",\"not\":{\"enum\":[\"X\"]},\"minLength\":1,"
+                        + "\"allOf\":[{\"not\":{\"pattern\":\"" + DEC + "\"}}]}");
+        expectPatternMatches("DECIMAL_PATTERN matches numbers",
+                List.of("25", "25.00", "-0.5", "+3", ".5", "1.", "1.5E+3", "2e-7"), true);
+        expectPatternMatches("DECIMAL_PATTERN rejects text",
+                List.of("FULL", "1,250.00", "$25.00", "25.OO", " 25", "25 ", "1e", "-", ".", "e5", "0x1F"), false);
         expectThrows("non-decimal on type number rejected",
                 field("{\"type\":\"number\",\"format\":\"non-decimal\"}"));
         expectThrows("empty branch + non-decimal rejected",
@@ -117,6 +127,18 @@ public final class BsonSchemaConverterTest {
 
         System.out.printf("%n%d passed, %d failed%n", passed, failed);
         if (failed > 0) System.exit(1);
+    }
+
+    private static final String DEC = BsonSchemaConverter.DECIMAL_PATTERN.replace("\\", "\\\\");
+
+    private static void expectPatternMatches(String label, List<String> values, boolean expected) {
+        java.util.regex.Pattern p = java.util.regex.Pattern.compile(BsonSchemaConverter.DECIMAL_PATTERN);
+        List<String> wrong = values.stream().filter(v -> p.matcher(v).matches() != expected).toList();
+        if (wrong.isEmpty()) {
+            pass("%-40s %s", label, values);
+        } else {
+            fail("%-40s wrong for %s", label, wrong);
+        }
     }
 
     /** Wraps a property subschema in an object schema under the name "f". */

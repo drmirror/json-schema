@@ -49,7 +49,7 @@ document. The conversions it performs:
 | `{"type":"integer"}`                     | `{"bsonType":"int"}` (32 bit) |
 | `{"type":"integer","format":"int64"}`    | `{"bsonType":"long"}` (64 bit) |
 | `{"type":"string","format":"date"}`      | `{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"}` |
-| `{"type":"string","format":"non-decimal"}` | `{"type":"string","minLength":1}` |
+| `{"type":"string","format":"non-decimal"}` | `{"type":"string","minLength":1,"not":{"pattern":DECIMAL_PATTERN}}` |
 
 `anyOf` branches are converted like any other subschema, so the multi-type
 field from the guidelines
@@ -61,7 +61,20 @@ field from the guidelines
 becomes `{"anyOf": [{"bsonType": "decimal"}, {"enum": ["FULL"]}]}`. The
 `non-decimal` format is meant for the open-ended text branch of such an
 `anyOf`, when the possible text values are not known. MongoDB has no `format`
-keyword, so it becomes a non-empty string constraint.
+keyword, so it becomes a string that must be non-empty and must **not** look
+like a number. `DECIMAL_PATTERN` is
+
+```
+^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$
+```
+
+which matches exactly what a `decimal` field parses (checked against
+`BigDecimal` for all short ASCII strings). This catches applications that
+skip the conversion and store every value as a string: `"25.00"` as a string
+fails the decimal branch (not a BSON decimal) and the non-decimal branch (looks
+like a number), so MongoDB rejects the document. Text such as `"WAIVED"` and
+real decimals are accepted. If the schema already has a `not` of its own, the
+exclusion is added under `allOf` instead.
 
 Plus these structural behaviours:
 
@@ -151,7 +164,8 @@ arrays, numbers, `null`) under an `anyOf` are walked as usual, so conversions
 inside object branches still happen.
 
 A `{"type":"string","format":"non-decimal"}` value is never converted. It is
-rejected if it is empty or parses as a decimal. Note that a malformed number
+rejected if it is empty or matches `BsonSchemaConverter.DECIMAL_PATTERN`, the
+same regex the BSON schema uses, so the converter and MongoDB agree. Note that a malformed number
 such as `"1,250.00"` or `"$25.00"` does not parse as a decimal, so under
 `decimal` + `non-decimal` it silently stays a string. That is why the
 guidelines recommend listing the allowed text values in an `enum` instead.

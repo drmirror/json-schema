@@ -89,6 +89,8 @@ public final class JsonSchemaTypeConverterTest {
         String nonDecimal = "{\"type\":\"string\",\"format\":\"non-decimal\"}";
         expectValue("non-decimal", "text stays string", nonDecimal, "\"N/A\"", String.class, "N/A");
         expectValueThrows("non-decimal", "number rejected", nonDecimal, "\"12\"");
+        expectValueThrows("non-decimal", "exponent number rejected", nonDecimal, "\"1.5E+3\"");
+        expectValue("non-decimal", "malformed number stays", nonDecimal, "\"$25.00\"", String.class, "$25.00");
         expectValueThrows("non-decimal", "empty rejected",  nonDecimal, "\"\"");
 
         System.out.printf("%n%d passed, %d failed%n", passed, failed);
